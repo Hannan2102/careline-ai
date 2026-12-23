@@ -162,6 +162,7 @@ def _rules_answered(awaiting: AwaitedInput, baseline: ExtractedTurn) -> bool:
                 baseline.ordinal is not None
                 or baseline.none_suitable
                 or baseline.confirm is not None
+                or baseline.date_preference is not None
             )
         case AwaitedInput.MEDICATION_CHOICE:
             return (
@@ -171,7 +172,7 @@ def _rules_answered(awaiting: AwaitedInput, baseline: ExtractedTurn) -> bool:
                 or baseline.confirm is not None
             )
         case AwaitedInput.CONFIRMATION:
-            return baseline.confirm is not None
+            return baseline.confirm is not None or baseline.date_preference is not None
         case _:
             return True
 
@@ -446,7 +447,12 @@ class LLMExtractor:
             # earliest you said". Only ever when the rules found nothing, and
             # only a plausible position: a hallucinated 7 against three
             # options books the wrong thing rather than asking.
-            ordinal=baseline.ordinal if baseline.ordinal is not None else seen.position(),
+            #
+            # Never over a date the rules read: "January 5th" is not option
+            # five, and the rules have already decided which one it was.
+            ordinal=baseline.ordinal
+            if baseline.ordinal is not None or baseline.date_preference is not None
+            else seen.position(),
             confirm=baseline.confirm if baseline.confirm is not None else seen.confirm,
             none_suitable=baseline.none_suitable or bool(seen.none_suitable),
             out_of_scope=bool(seen.out_of_scope),
@@ -462,5 +468,8 @@ class LLMExtractor:
             # name both times.
             list_all=baseline.list_all
             or (bool(seen.list_all) and not (baseline.medication_name or seen.medication_name)),
+            # The rules' alone (AGENTS.md): resolving "next Tuesday" is
+            # calendar arithmetic, and a model asked to do it guesses.
+            date_preference=baseline.date_preference,
             entities=baseline.entities,
         )

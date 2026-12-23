@@ -370,3 +370,31 @@ class TestOutOfScope:
         llm = FakeLLM('{"intent": "book_appointment", "out_of_scope": true}')
         result = await extractor(llm).aextract("I need an appointment", ExtractionContext())
         assert result.intent is Intent.BOOK_APPOINTMENT
+
+
+class TestDatesStayWithTheRules:
+    """'Next Tuesday' is calendar arithmetic, and the model is never asked it."""
+
+    TODAY = date(2026, 12, 23)
+
+    async def test_a_date_the_rules_read_needs_no_model_while_choosing(self) -> None:
+        llm = FakeLLM('{"ordinal": 2}')
+        result = await extractor(llm).aextract(
+            "do you have anything next Tuesday?",
+            ExtractionContext(awaiting=AwaitedInput.SLOT_CHOICE, today=self.TODAY),
+        )
+        assert llm.calls == 0
+        assert result.date_preference is not None
+        assert result.date_preference.single_day == date(2026, 12, 29)
+        assert result.ordinal is None
+
+    async def test_a_model_ordinal_never_overrides_a_date(self) -> None:
+        """Wherever the model is consulted, the rules' date stands and its ordinal does not."""
+        llm = FakeLLM('{"intent": "book_appointment", "confidence": 0.9, "ordinal": 5}')
+        result = await extractor(llm).aextract(
+            "I was hoping for something around January 5th",
+            ExtractionContext(today=self.TODAY),
+        )
+        assert result.date_preference is not None
+        assert result.date_preference.single_day == date(2027, 1, 5)
+        assert result.ordinal is None

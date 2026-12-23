@@ -27,6 +27,7 @@ from app.ehr.base import (
 )
 from app.observability.logging import get_logger
 from app.schemas.domain import Appointment, AppointmentStatus, AppointmentType, AvailableSlot
+from app.schemas.preferences import DatePreference
 from app.services.base import (
     ConflictError,
     NotFoundError,
@@ -34,6 +35,7 @@ from app.services.base import (
     UpstreamUnavailableError,
     ValidationError,
 )
+from app.utils.scheduling import clinic_date
 
 logger = get_logger(__name__)
 
@@ -45,6 +47,15 @@ MAX_SEARCH_WINDOW_DAYS = 90
 
 #: Offering two or three options is a decision; offering twelve is a menu.
 DEFAULT_OFFER_COUNT = 3
+
+#: Enough raw availability to filter by a preference. The unfiltered search
+#: takes the first 200 start times, which is three or four days of a quiet
+#: diary -- fine for "the soonest", and useless for "Tuesday afternoons".
+PREFERENCE_SEARCH_LIMIT = 20_000
+
+#: When nothing fits, how far past the requested window to look for the
+#: nearest alternatives.
+NEAREST_SEARCH_DAYS = 21
 
 
 class AppointmentClassification(BaseModel):
@@ -200,34 +211,99 @@ class SchedulingService:
         count: int = DEFAULT_OFFER_COUNT,
         now: datetime | None = None,
         distinct_days: bool = False,
+        preference: DatePreference | None = None,
     ) -> list[AvailableSlot]:
         """A small, varied set of bookable times.
 
-        Filters out anything too soon to attend, then spreads the offers.
+        Filters out anything too soon to attend, and anything ``preference``
+        does not admit, then spreads the offers.
         """
         moment = now or datetime.now(UTC)
         if end_date < start_date:
             raise ValidationError("end date cannot precede start date")
         if (end_date - start_date).days > MAX_SEARCH_WINDOW_DAYS:
             raise ValidationError(f"search window cannot exceed {MAX_SEARCH_WINDOW_DAYS} days")
+        bookable = await self._bookable(
+            appointment_type,
+            start_date,
+            end_date,
+            practitioner_ref,
+            moment,
+            limit=200 if preference is None else PREFERENCE_SEARCH_LIMIT,
+        )
+        if preference is not None:
+            bookable = [s for s in bookable if preference.admits(s.start)]
+            # Asked about a week, a caller wants a choice of days, not three
+            # doctors at 8:30 on the Monday. Asked about one day, the
+            # clinicians are the choice.
+            distinct_days = distinct_days or preference.single_day is None
+        return spread_offers(bookable, count, distinct_days=distinct_days)
+
+    async def find_nearest_offers(
+        self,
+        appointment_type: AppointmentType,
+        preference: DatePreference,
+        practitioner_ref: str | None = None,
+        count: int = DEFAULT_OFFER_COUNT,
+        now: datetime | None = None,
+    ) -> list[AvailableSlot]:
+        """The bookable times closest to a preference nothing satisfied.
+
+        Ranked by how many days each is from the window asked for, then by
+        whether it at least has the weekday and time of day asked for, so the
+        answer to an unavailable "Tuesday afternoon" is the nearest afternoon
+        rather than the nearest anything. Returned in time order, to be read
+        out as a list.
+        """
+        moment = now or datetime.now(UTC)
+        start = moment.date() + timedelta(days=1)
+        reach = max(preference.latest, start) + timedelta(days=NEAREST_SEARCH_DAYS)
+        end = min(reach, start + timedelta(days=MAX_SEARCH_WINDOW_DAYS))
         if practitioner_ref and practitioner_ref not in PRACTITIONERS_BY_REF:
             raise NotFoundError(f"no practitioner {practitioner_ref!r} at this clinic")
 
+        bookable = await self._bookable(
+            appointment_type, start, end, practitioner_ref, moment, PREFERENCE_SEARCH_LIMIT
+        )
+
+        def distance(slot: AvailableSlot) -> tuple[int, bool, datetime]:
+            day = clinic_date(slot.start)
+            if day < preference.earliest:
+                gap = (preference.earliest - day).days
+            elif day > preference.latest:
+                gap = (day - preference.latest).days
+            else:
+                gap = 0
+            return gap, not preference.admits_shape(slot.start), slot.start
+
+        chosen = spread_offers(sorted(bookable, key=distance), count)
+        return sorted(chosen, key=lambda s: (s.start, s.practitioner_name))
+
+    async def _bookable(
+        self,
+        appointment_type: AppointmentType,
+        start_date: date,
+        end_date: date,
+        practitioner_ref: str | None,
+        moment: datetime,
+        limit: int,
+    ) -> list[AvailableSlot]:
+        """Free times far enough ahead to attend."""
+        if practitioner_ref and practitioner_ref not in PRACTITIONERS_BY_REF:
+            raise NotFoundError(f"no practitioner {practitioner_ref!r} at this clinic")
         try:
             slots = await self.ehr.get_available_slots(
                 appointment_type=appointment_type,
                 start_date=start_date,
                 end_date=end_date,
                 practitioner_ref=practitioner_ref,
-                limit=200,
+                limit=limit,
             )
         except EHRNotFoundError as exc:
             raise NotFoundError(str(exc)) from exc
         except (EHRUnavailableError, EHRError) as exc:
             raise UpstreamUnavailableError(str(exc)) from exc
-
-        bookable = [s for s in slots if s.start - moment >= MIN_BOOKING_LEAD]
-        return spread_offers(bookable, count, distinct_days=distinct_days)
+        return [s for s in slots if s.start - moment >= MIN_BOOKING_LEAD]
 
     # ------------------------------------------------------------- writing
     async def book(

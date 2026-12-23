@@ -138,7 +138,7 @@ async def main() -> int:
 
     settings = get_settings()
     if settings.ehr_provider is EHRProviderName.MEMORY:
-        await seed_memory_store(get_default_memory_store())
+        await seed_memory_store(get_default_memory_store(), prefill_diary=True)
 
     # The same database the API uses, so a conversation held here shows up on
     # the dashboard. A CLI that recorded nothing would make `make chat` a

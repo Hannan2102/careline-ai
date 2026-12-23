@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
 
 from app.config.clinic import PRACTITIONERS, PRACTITIONERS_BY_REF, schedule_ref_for
@@ -421,21 +422,33 @@ class MemoryFHIRProvider(EHRProvider):
         return appointment_to_domain(resource)
 
 
-def build_slot_resources(days: list[date]) -> list[FhirResource]:
-    """Free Slot resources for every practitioner across the given days."""
+def build_slot_resources(
+    days: list[date], taken: Mapping[str, str] | None = None
+) -> list[FhirResource]:
+    """Slot resources for every practitioner across the given days.
+
+    Free, except the ids in ``taken``, which are written unavailable with the
+    reason as their comment (see ``app.ehr.diary``).
+    """
+    from app.ehr.diary import PREFILLED_STATUS
     from app.fhir.mappings import slot_to_fhir
 
+    unavailable = taken or {}
     resources: list[FhirResource] = []
     for practitioner in PRACTITIONERS:
         schedule_ref = schedule_ref_for(practitioner.reference)
         for day in days:
             for start in grid_starts(day):
+                slot_id = slot_id_for(practitioner.reference, start)
+                reason = unavailable.get(slot_id)
                 resources.append(
                     slot_to_fhir(
-                        slot_id=slot_id_for(practitioner.reference, start),
+                        slot_id=slot_id,
                         schedule_ref=schedule_ref,
                         start=start,
                         end=start + timedelta(minutes=15),
+                        status=PREFILLED_STATUS if reason else "free",
+                        comment=reason,
                     )
                 )
     return resources

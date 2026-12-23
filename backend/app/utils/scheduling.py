@@ -15,11 +15,13 @@ from app.config.clinic import (
     SLOT_GRID_MINUTES,
     STANDARD_HOURS,
     WORKING_DAYS,
+    holiday_on,
 )
 
 
 def is_working_day(day: date) -> bool:
-    return day.weekday() in WORKING_DAYS
+    """Open for appointments: a working weekday that is not a public holiday."""
+    return day.weekday() in WORKING_DAYS and holiday_on(day) is None
 
 
 def working_intervals(day: date) -> list[tuple[datetime, datetime]]:

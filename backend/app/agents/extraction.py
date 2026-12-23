@@ -19,10 +19,12 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Protocol
 
+from app.agents.date_preference import parse_date_preference
 from app.agents.dob_parser import DobParse, DobStatus, parse_date_of_birth
 from app.agents.intents import Intent
 from app.agents.spelling import parse_spelled
 from app.config.clinic import CLINIC_TIMEZONE, FAQ_TOPIC_ALIASES, PRACTITIONERS
+from app.schemas.preferences import DatePreference
 from app.utils.formatting import mentions_a_weekday
 from app.workflows.base import AwaitedInput, SlotOffer
 
@@ -71,6 +73,10 @@ class ExtractedTurn:
     #: on" from a clumsy answer to the question just asked is comprehension,
     #: and acting on it wrongly throws away a booking half made.
     changes_subject: bool = False
+    #: When the caller would like to come in, resolved to dates by the rules
+    #: (agents/date_preference.py). Never set while an identity answer is
+    #: awaited, so a date of birth is never read as a booking request.
+    date_preference: DatePreference | None = None
     entities: dict[str, str] = field(default_factory=dict)
 
 
@@ -85,6 +91,9 @@ class ExtractionContext:
     awaiting: AwaitedInput | None = None
     offers: tuple[SlotOffer, ...] = ()
     known_medications: tuple[str, ...] = ()
+    #: The clinic-local date, which "next Tuesday" is counted from. ``None``
+    #: means no date preference is read at all.
+    today: date | None = None
 
 
 class TurnExtractor(Protocol):
@@ -503,6 +512,54 @@ NO_WORDS = frozenset(
 #: Only consulted while times are on the table, which is what makes the looser
 #: phrasings safe: "anything else" is a request for other times when it
 #: follows a list of them, whatever it means anywhere else.
+#: The answers that are about who the caller is. A date heard during these is
+#: a date of birth or a correction to one, never a time to book.
+IDENTITY_ANSWERS = frozenset(
+    {
+        AwaitedInput.NAME_CONFIRMATION,
+        AwaitedInput.NAME_SPELLING,
+        AwaitedInput.DATE_OF_BIRTH,
+        AwaitedInput.DOB_CONFIRMATION,
+        AwaitedInput.DOB_DISAMBIGUATION,
+        AwaitedInput.SECOND_FACTOR,
+        AwaitedInput.PHONE,
+    }
+)
+
+#: The questions every call opens with, where the reason for calling is
+#: classified in full (ADR 010).
+_OPENING_QUESTIONS = (AwaitedInput.NAME, AwaitedInput.PATIENT_STATUS)
+
+#: Asking what there is, rather than taking what was offered.
+AVAILABILITY_QUESTIONS = (
+    "anything",
+    "any time",
+    "anytime",
+    "any appointments",
+    "any availability",
+    "availability",
+    "available",
+    "free",
+    "do you have",
+    "have you got",
+    "got any",
+    "is there",
+    "are there",
+    "how about",
+    "what about",
+    "instead",
+    "rather",
+    "prefer",
+    "can i come",
+    "could i come",
+    "can you do",
+    "could you do",
+    "what do you have",
+    "what have you got",
+    "any slots",
+    "openings",
+)
+
 NONE_SUITABLE = (
     "none of those",
     "none of them",
@@ -948,9 +1005,16 @@ class RuleBasedExtractor:
 
         intent, confidence = self._intent(lowered, context)
         born = self._date_of_birth(text)
+        ordinal = self._ordinal(lowered, context)
+        preference = self._date_preference(text, context)
+        if preference is not None:
+            ordinal, preference = self._choice_or_request(lowered, context, ordinal, preference)
+            if self._opens_a_booking(lowered, context, intent, confidence, preference):
+                intent, confidence = Intent.BOOK_APPOINTMENT, 0.7
         return ExtractedTurn(
             intent=intent,
             confidence=confidence,
+            date_preference=preference,
             full_name=self._name(text, context),
             date_of_birth=born.value,
             dob_candidates=born.candidates if born.status is DobStatus.AMBIGUOUS else (),
@@ -962,7 +1026,7 @@ class RuleBasedExtractor:
             practitioner_name=self._practitioner(lowered),
             medication_name=self._medication(lowered, context),
             faq_topic=self._faq_topic(lowered),
-            ordinal=self._ordinal(lowered, context),
+            ordinal=ordinal,
             confirm=self._confirmation(lowered, context),
             none_suitable=any(phrase in lowered for phrase in NONE_SUITABLE),
             list_all=any(
@@ -982,6 +1046,69 @@ class RuleBasedExtractor:
                 )
             ),
         )
+
+    # ---------------------------------------------------- date preference
+    @staticmethod
+    def _date_preference(text: str, context: ExtractionContext) -> DatePreference | None:
+        """When the caller would like to come in, if they said.
+
+        Not read while the agent is asking who they are: "the fifteenth of
+        February" in answer to "your date of birth?" is not a booking request,
+        and the question asked is what says so.
+        """
+        if context.today is None or context.awaiting in IDENTITY_ANSWERS:
+            return None
+        return parse_date_preference(text, context.today, offers_count=len(context.offers))
+
+    @staticmethod
+    def _choice_or_request(
+        lowered: str,
+        context: ExtractionContext,
+        ordinal: int | None,
+        preference: DatePreference,
+    ) -> tuple[int | None, DatePreference | None]:
+        """Picking one of the times read out, or asking for a different one?
+
+        Both can be heard in one sentence, and only one can be acted on.
+
+        * "Do you have anything Tuesday afternoon?" asks; any offer that
+          happens to be on a Tuesday is not what was chosen.
+        * "Tuesday, please" with a Tuesday on the list picks it. That is the
+          rule that has always resolved a named day against the offers, and it
+          stays the rule: the list actually read out is the better evidence.
+        * "January 5th" with three offers is a date, not option five -- an
+          ordinal the preference rules out is dropped, never acted on.
+        """
+        if ordinal is None:
+            return None, preference
+        if any(phrase in lowered for phrase in AVAILABILITY_QUESTIONS):
+            return None, preference
+        offer = next((o for o in context.offers if o.index == ordinal), None)
+        if offer is not None and preference.admits(offer.start):
+            return ordinal, None
+        if offer is not None and mentions_a_weekday(lowered) and not preference.has_time:
+            return ordinal, None
+        return None, preference
+
+    @staticmethod
+    def _opens_a_booking(
+        lowered: str,
+        context: ExtractionContext,
+        intent: Intent,
+        confidence: float,
+        preference: DatePreference | None,
+    ) -> bool:
+        """'What have you got next week?' is a booking nobody called a booking.
+
+        Only outside a workflow, and only for a turn nothing else claimed: an
+        unknown request, or a clinic question with no answer that would
+        otherwise go to the front desk.
+        """
+        if preference is None or context.awaiting not in (None, *_OPENING_QUESTIONS):
+            return False
+        if not any(phrase in lowered for phrase in AVAILABILITY_QUESTIONS):
+            return False
+        return intent is Intent.UNKNOWN or (intent is Intent.CLINIC_FAQ and confidence < 0.9)
 
     # ------------------------------------------------------------- intent
     def _intent(self, lowered: str, context: ExtractionContext) -> tuple[Intent, float]:

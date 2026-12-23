@@ -10,30 +10,35 @@ Everything here is fictional. See synthetic-data/README.md.
 from __future__ import annotations
 
 import json
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 
-from app.config.clinic import PRACTITIONERS
+from app.config.clinic import CLINIC_TIMEZONE, PRACTITIONERS
 from app.ehr.base import EHRConflictError, EHRNotFoundError
+from app.ehr.diary import prefilled_slots
 from app.ehr.local_fhir import LocalFHIRProvider, build_seed_bundles
 from app.ehr.memory_fhir import InMemoryFhirStore, MemoryFHIRProvider, build_slot_resources
 from app.fhir.client import FhirClient
 from app.fhir.mappings import is_runtime_patient
 from app.fhir.models import FhirResource
 from app.schemas.domain import AppointmentType
-from app.utils.scheduling import is_working_day
+from app.utils.scheduling import covering_grid_starts, is_working_day, slot_id_for
 
 #: repo_root/synthetic-data/fhir/curated
 CURATED_DIR = Path(__file__).resolve().parents[3] / "synthetic-data" / "fhir" / "curated"
 
-DEFAULT_DAYS_AHEAD = 14
+#: Six weeks: "sometime next month" has to have an answer, and the booking
+#: workflow's widened search (45 days) should not run past the diary's end.
+DEFAULT_DAYS_AHEAD = 42
 
 #: A pre-booked appointment so "when is my appointment?", cancellation, and
 #: rescheduling demos have something to work with from a fresh seed.
 DEMO_APPOINTMENT_PATIENT = "Patient/demo-john-smith"
 DEMO_APPOINTMENT_PRACTITIONER = "Practitioner/prac-sarah-patel"
 DEMO_APPOINTMENT_TYPE = AppointmentType.DIABETES_FOLLOW_UP
-DEMO_APPOINTMENT_LOCAL_HOUR_UTC = 13  # 09:00 America/New_York during EDT
+#: Clinic-local, so it is 9:00 AM in January as well as in September. It was
+#: a fixed UTC hour, which put the appointment at 8:00 AM all winter.
+DEMO_APPOINTMENT_LOCAL_TIME = time(9, 0)
 
 
 def load_curated_resources(curated_dir: Path | None = None) -> list[FhirResource]:
@@ -67,20 +72,52 @@ def build_dataset(
     days_ahead: int = DEFAULT_DAYS_AHEAD,
     today: date | None = None,
     curated_dir: Path | None = None,
+    prefill_diary: bool = False,
 ) -> list[FhirResource]:
-    """Curated clinic and patients, plus generated free slots."""
+    """Curated clinic and patients, plus generated slots.
+
+    With ``prefill_diary`` the slots look like a working clinic's: standing
+    non-clinic time and bookings made elsewhere are already taken
+    (``app.ehr.diary``). Without it every slot is free, which is what the
+    tests want -- a first offer they can name without simulating a diary.
+    """
     days = upcoming_days(days_ahead, today)
-    return load_curated_resources(curated_dir) + build_slot_resources(days)
+    taken = (
+        prefilled_slots(
+            days,
+            today=today or datetime.now(UTC).date(),
+            keep_free=_demo_appointment_slot_ids(today),
+        )
+        if prefill_diary
+        else None
+    )
+    return load_curated_resources(curated_dir) + build_slot_resources(days, taken)
+
+
+def _demo_appointment_start(today: date | None = None) -> datetime | None:
+    """When the pre-booked demo appointment starts: Dr. Patel, 09:00, soon."""
+    for day in upcoming_days(7, today):
+        return datetime.combine(
+            day, DEMO_APPOINTMENT_LOCAL_TIME, tzinfo=CLINIC_TIMEZONE
+        ).astimezone(UTC)
+    return None
 
 
 def _demo_appointment_slot_id(today: date | None = None) -> str | None:
-    """Slot id for the pre-booked demo appointment: Dr. Patel, 09:00, soon."""
-    from app.utils.scheduling import slot_id_for
+    """Slot id for the pre-booked demo appointment."""
+    start = _demo_appointment_start(today)
+    return slot_id_for(DEMO_APPOINTMENT_PRACTITIONER, start) if start else None
 
-    for day in upcoming_days(7, today):
-        start = datetime(day.year, day.month, day.day, DEMO_APPOINTMENT_LOCAL_HOUR_UTC, tzinfo=UTC)
-        return slot_id_for(DEMO_APPOINTMENT_PRACTITIONER, start)
-    return None
+
+def _demo_appointment_slot_ids(today: date | None = None) -> list[str]:
+    """Every grid slot the demo appointment needs, kept clear of the diary fill."""
+    start = _demo_appointment_start(today)
+    if start is None:
+        return []
+    return [
+        slot_id_for(DEMO_APPOINTMENT_PRACTITIONER, grid_start)
+        for grid_start in covering_grid_starts(start, DEMO_APPOINTMENT_TYPE.duration_minutes)
+    ]
 
 
 async def _book_demo_appointment(
@@ -108,11 +145,12 @@ async def seed_memory_store(
     days_ahead: int = DEFAULT_DAYS_AHEAD,
     today: date | None = None,
     reset: bool = True,
+    prefill_diary: bool = False,
 ) -> dict[str, int]:
     """Load the dataset into an in-memory store. Returns a resource-count summary."""
     if reset:
         store.clear()
-    store.put_all(build_dataset(days_ahead, today))
+    store.put_all(build_dataset(days_ahead, today, prefill_diary=prefill_diary))
     provider = MemoryFHIRProvider(store=store)
     booked = await _book_demo_appointment(provider, today)
     summary = dict(store.summary)
@@ -124,13 +162,14 @@ async def seed_fhir_server(
     client: FhirClient,
     days_ahead: int = DEFAULT_DAYS_AHEAD,
     today: date | None = None,
+    prefill_diary: bool = False,
 ) -> dict[str, int]:
     """Load the dataset into a FHIR server via transaction bundles.
 
     Uses conditional PUT at known ids, so re-running updates in place rather
     than creating duplicates.
     """
-    resources = build_dataset(days_ahead, today)
+    resources = build_dataset(days_ahead, today, prefill_diary=prefill_diary)
     bundles = build_seed_bundles(resources)
     for bundle in bundles:
         await client.transaction(bundle)
@@ -150,6 +189,7 @@ async def reset_fhir_server(
     client: FhirClient,
     days_ahead: int = DEFAULT_DAYS_AHEAD,
     today: date | None = None,
+    prefill_diary: bool = False,
 ) -> dict[str, int]:
     """Return a FHIR server to the freshly-seeded state.
 
@@ -168,10 +208,11 @@ async def reset_fhir_server(
         if is_runtime_patient(str(resource["id"])):
             await client.delete("Patient", str(resource["id"]))
 
-    # Re-seeding rewrites roughly a thousand Slot resources, which is wasteful
+    # Re-seeding rewrites a few thousand Slot resources, which is wasteful
     # when a test dirtied three of them. Free the busy ones instead, and fall
     # back to a full seed only when the dataset is absent or covers the wrong
-    # dates.
+    # dates. Only `busy` is freed: a prefilled diary's `busy-unavailable` time
+    # was never held by an appointment here (app.ehr.diary).
     if await _dataset_is_current(client, today):
         busy = await client.search("Slot", {"status": "busy", "_count": "1000"})
         for slot in busy:
@@ -185,7 +226,9 @@ async def reset_fhir_server(
             "_full_seed": 0,
         }
 
-    return await seed_fhir_server(client, days_ahead=days_ahead, today=today)
+    return await seed_fhir_server(
+        client, days_ahead=days_ahead, today=today, prefill_diary=prefill_diary
+    )
 
 
 async def _dataset_is_current(client: FhirClient, today: date | None) -> bool:
@@ -200,9 +243,13 @@ async def _dataset_is_current(client: FhirClient, today: date | None) -> bool:
     return probe is not None and await client.try_read("Slot", probe) is not None
 
 
-def dataset_report(days_ahead: int = DEFAULT_DAYS_AHEAD, today: date | None = None) -> str:
+def dataset_report(
+    days_ahead: int = DEFAULT_DAYS_AHEAD,
+    today: date | None = None,
+    prefill_diary: bool = False,
+) -> str:
     """Human-readable summary, used by the seed script and tests."""
-    resources = build_dataset(days_ahead, today)
+    resources = build_dataset(days_ahead, today, prefill_diary=prefill_diary)
     counts: dict[str, int] = {}
     for resource in resources:
         counts[resource["resourceType"]] = counts.get(resource["resourceType"], 0) + 1

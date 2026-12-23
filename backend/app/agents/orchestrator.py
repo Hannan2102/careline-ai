@@ -20,7 +20,7 @@ way into a verified session, whichever entry point opened the call.
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 from pydantic import BaseModel, ConfigDict
@@ -42,6 +42,7 @@ from app.config.settings import Settings, get_settings
 from app.observability.logging import bind_trace, clear_trace, get_logger
 from app.safety.models import SafetyOutcome
 from app.schemas.domain import AppointmentType, AuditAction, EscalationCategory
+from app.schemas.preferences import DatePreference
 from app.services.audit_service import AuditService
 from app.services.base import NotVerifiedError
 from app.services.coverage_service import CoverageService
@@ -52,6 +53,7 @@ from app.services.refill_service import RefillService
 from app.services.safety_service import SafetyService
 from app.services.scheduling_service import SchedulingService
 from app.services.verification_service import VerificationService
+from app.utils.scheduling import clinic_date
 from app.workflows.appointment_management import (
     AppointmentManagementWorkflow,
     ManagementAction,
@@ -397,7 +399,9 @@ class Orchestrator:
 
             # 2. Extraction, with the outstanding question as context.
             extraction_started = time.perf_counter()
-            context = self._context(session)
+            # Today in the clinic's own terms: "tomorrow" said at 9 PM in New
+            # York is the next New York day, whatever the UTC date says.
+            context = replace(self._context(session), today=clinic_date(moment))
             heard = self._with_carry(session, utterance, context)
             extracted = await self.extractor.aextract(heard, context)
             extraction_ms = (time.perf_counter() - extraction_started) * 1000
@@ -745,6 +749,12 @@ class Orchestrator:
             "medication_name": extracted.medication_name,
             "faq_topic": extracted.faq_topic,
             "list_all": extracted.list_all,
+            # "I'd like an appointment next Tuesday, my name is ..." -- the
+            # date is half the request, and is still wanted once they are
+            # verified.
+            "date_preference": extracted.date_preference.model_dump(mode="json")
+            if extracted.date_preference is not None
+            else None,
         }
         logger.info(
             "request_held_for_identity",
@@ -789,6 +799,9 @@ class Orchestrator:
             medication_name=text("medication_name"),
             faq_topic=text("faq_topic"),
             list_all=bool(held.get("list_all")),
+            date_preference=DatePreference.model_validate(held["date_preference"])
+            if isinstance(held.get("date_preference"), dict)
+            else None,
         )
         response = await self._route(session, resumed, ExtractionContext(), "", now)
         if response is None:
@@ -1130,6 +1143,7 @@ class Orchestrator:
             slot_choice=extracted.ordinal,
             none_suitable=extracted.none_suitable,
             confirm=extracted.confirm,
+            date_preference=extracted.date_preference,
         )
 
     @staticmethod
@@ -1144,6 +1158,7 @@ class Orchestrator:
             slot_choice=extracted.ordinal,
             none_suitable=extracted.none_suitable,
             confirm=extracted.confirm,
+            date_preference=extracted.date_preference,
         )
 
     @staticmethod

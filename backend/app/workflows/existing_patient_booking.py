@@ -17,14 +17,16 @@ from enum import StrEnum
 from pydantic import BaseModel, ConfigDict
 
 from app.agents.state import SessionState
-from app.config.clinic import find_practitioner_by_name
+from app.config.clinic import PRACTITIONERS_BY_REF, find_practitioner_by_name
 from app.observability.logging import get_logger
-from app.schemas.domain import AppointmentType, AuditAction, EscalationCategory
+from app.schemas.domain import AppointmentType, AuditAction, AvailableSlot, EscalationCategory
+from app.schemas.preferences import DatePreference
 from app.services.audit_service import AuditService
 from app.services.base import ConflictError, NotFoundError, UpstreamUnavailableError
 from app.services.escalation_service import EscalationService
 from app.services.scheduling_service import (
     DEFAULT_OFFER_COUNT,
+    MAX_SEARCH_WINDOW_DAYS,
     SchedulingService,
     classify_reason,
 )
@@ -42,6 +44,7 @@ from app.workflows.base import (
     begin_request,
 )
 from app.workflows.identity import ASK_NAME, IdentityCollector, IdentityOutcome
+from app.workflows.preferences import capitalised, why_nothing
 
 logger = get_logger(__name__)
 
@@ -85,6 +88,9 @@ class BookingInput(BaseModel):
     #: The patient rejected every offer and wants different times.
     none_suitable: bool = False
     confirm: bool | None = None
+    #: When they would like to come in: "next Tuesday afternoon". Already
+    #: resolved to dates by the rules; the workflow only searches it.
+    date_preference: DatePreference | None = None
 
 
 class ExistingPatientBookingWorkflow:
@@ -293,12 +299,25 @@ class ExistingPatientBookingWorkflow:
             memory.set("practitioner_ref", practitioner.reference if practitioner else None)
             memory.set("practitioner_unmatched", practitioner is None)
 
+        if turn.date_preference is not None:
+            # A new date replaces the last one and the paging that went with
+            # it: "what about the 12th?" starts a search, it does not continue
+            # the one before.
+            memory.set("preference", turn.date_preference.model_dump(mode="json"))
+            memory.set("search_from", None)
+            memory.set("distinct_days", False)
+
     async def _search_and_offer(
         self, session: SessionState, turn: BookingInput, now: datetime
     ) -> WorkflowResponse:
         memory = self._memory(session)
         appointment_type = AppointmentType(memory.get("appointment_type"))
         practitioner_ref = memory.get("practitioner_ref")
+        preference = self._preference(memory)
+        if preference is not None:
+            return await self._offer_for_preference(
+                session, turn, now, appointment_type, practitioner_ref, preference
+            )
         search_days = int(memory.get("search_days", INITIAL_SEARCH_DAYS))
         # Where the last round of offers got to. Searching from today again
         # after the caller has said none of them worked returns the same times
@@ -369,7 +388,16 @@ class ExistingPatientBookingWorkflow:
         memory = self._memory(session)
         offers = self._stored_offers(memory)
 
+        if turn.date_preference is not None and turn.slot_choice is None:
+            # "Do you have anything on the 12th?" -- not a rejection, a new
+            # search. Checked before ``none_suitable``, because "none of
+            # those, what about Friday?" says both and means the second.
+            return await self._search_and_offer(session, turn, now)
+
         if turn.none_suitable:
+            # Paging on from the offers just made, so any date asked for
+            # earlier has been answered and is let go.
+            memory.set("preference", None)
             memory.set("search_days", WIDENED_SEARCH_DAYS)
             # Start after the last day already offered, and vary by day rather
             # than by clinician: somebody who has just turned down every time
@@ -428,6 +456,11 @@ class ExistingPatientBookingWorkflow:
     ) -> WorkflowResponse:
         memory = self._memory(session)
         chosen = SlotOffer.model_validate(memory.get("chosen"))
+
+        if turn.date_preference is not None and turn.confirm is not True:
+            # "Actually, could I do Wednesday instead?"
+            memory.set("state", BookingState.OFFERING_SLOTS.value)
+            return await self._search_and_offer(session, turn, now)
 
         if turn.confirm is False:
             memory.set("state", BookingState.OFFERING_SLOTS.value)
@@ -517,6 +550,10 @@ class ExistingPatientBookingWorkflow:
             now=now,
             distinct_days=distinct_days,
         )
+        return self._to_offers(slots)
+
+    @staticmethod
+    def _to_offers(slots: list[AvailableSlot]) -> tuple[SlotOffer, ...]:
         return tuple(
             SlotOffer(
                 index=position,
@@ -527,6 +564,101 @@ class ExistingPatientBookingWorkflow:
                 duration_minutes=slot.duration_minutes,
             )
             for position, slot in enumerate(slots, start=1)
+        )
+
+    @staticmethod
+    def _preference(memory: WorkflowMemory) -> DatePreference | None:
+        raw = memory.get("preference")
+        return DatePreference.model_validate(raw) if isinstance(raw, dict) else None
+
+    async def _find_preferred(
+        self,
+        appointment_type: AppointmentType,
+        practitioner_ref: str | None,
+        preference: DatePreference,
+        now: datetime,
+    ) -> list[AvailableSlot]:
+        """Times inside the window asked for, clipped to what can be booked."""
+        begin = max(preference.earliest, now.date() + timedelta(days=1))
+        end = min(preference.latest, begin + timedelta(days=MAX_SEARCH_WINDOW_DAYS))
+        if end < begin:
+            return []
+        return await self.scheduling.find_offers(
+            appointment_type=appointment_type,
+            start_date=begin,
+            end_date=end,
+            practitioner_ref=practitioner_ref,
+            count=DEFAULT_OFFER_COUNT,
+            now=now,
+            preference=preference,
+        )
+
+    async def _offer_for_preference(
+        self,
+        session: SessionState,
+        turn: BookingInput,
+        now: datetime,
+        appointment_type: AppointmentType,
+        practitioner_ref: str | None,
+        preference: DatePreference,
+    ) -> WorkflowResponse:
+        """Offer what was asked for, or say why not and offer the nearest.
+
+        In this order: the window with the clinician asked for, the window with
+        anyone, the nearest times with that clinician, the nearest with anyone.
+        The date wins over the clinician because it is the thing they just
+        said; a caller who cares more about the doctor says so.
+        """
+        memory = self._memory(session)
+        visit = appointment_type.display.lower()
+        asked = preference.describe()
+
+        slots = await self._find_preferred(appointment_type, practitioner_ref, preference, now)
+        if slots:
+            preamble = f"{capitalised(asked)} I have these times for a {visit}:"
+        else:
+            slots = (
+                await self._find_preferred(appointment_type, None, preference, now)
+                if practitioner_ref
+                else []
+            )
+            if slots:
+                memory.set("practitioner_ref", None)
+                name = PRACTITIONERS_BY_REF[str(practitioner_ref)].display_name
+                preamble = (
+                    f"{name} isn't free {asked}, but I have these times with our other clinicians:"
+                )
+            else:
+                slots = await self.scheduling.find_nearest_offers(
+                    appointment_type, preference, practitioner_ref, now=now
+                )
+                if not slots and practitioner_ref:
+                    slots = await self.scheduling.find_nearest_offers(
+                        appointment_type, preference, None, now=now
+                    )
+                if not slots:
+                    return self._escalate(
+                        session,
+                        turn,
+                        EscalationCategory.ADMINISTRATIVE,
+                        f"No {appointment_type.display} availability near {asked}.",
+                        "I can't find anything suitable in the diary at the moment. Let me "
+                        "pass you to our front desk, who can look at other options.",
+                    )
+                reason = why_nothing(preference, [s.start for s in slots], now)
+                preamble = f"{reason} The nearest times I have for a {visit} are:"
+
+        offers = self._to_offers(slots)
+        memory.set("offers", [offer.model_dump(mode="json") for offer in offers])
+        memory.set("state", BookingState.OFFERING_SLOTS.value)
+        listing = "; ".join(f"{o.index}) {o.label}" for o in offers)
+        return self._respond(
+            session,
+            BookingState.OFFERING_SLOTS,
+            WorkflowStatus.AWAITING_INPUT,
+            f"{preamble} {listing}. Which of those works best?",
+            awaiting=AwaitedInput.SLOT_CHOICE,
+            offers=offers,
         )
 
     @staticmethod

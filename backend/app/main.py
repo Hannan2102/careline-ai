@@ -54,8 +54,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # The in-memory store lives in this process, so it is seeded here rather
     # than by an external script (which would seed a store nobody can see).
+    # The diary is prefilled so a caller hears a working clinic's availability,
+    # not an empty grid (app.ehr.diary).
     if settings.ehr_provider is EHRProviderName.MEMORY:
-        summary = await seed_memory_store(get_default_memory_store())
+        summary = await seed_memory_store(get_default_memory_store(), prefill_diary=True)
         logger.info("seeded_memory_ehr", **summary)
 
     database = await open_database(settings)

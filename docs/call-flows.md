@@ -141,6 +141,43 @@ Reason → type → duration:
 Classification is LLM-assisted but constrained to this enum; an unmapped reason falls back
 to `FOLLOW_UP` and flags the visit note rather than inventing a type.
 
+### Asking for a date
+
+A caller can say when they would like to come in, with the request ("a follow-up next
+Tuesday afternoon"), while times are on offer ("do you have anything on the 12th?"), or
+at confirmation ("actually, could I do Friday instead?"). The same applies to a
+reschedule ("move my appointment to next Thursday").
+
+**Rules, not the model.** `agents/date_preference.py` resolves the words against the
+clinic-local date into a typed `DatePreference`: a window of days, optionally narrowed to
+weekdays and a time of day. The model is never asked what "next Tuesday" is, and its
+ordinal is never taken over a date the rules read ("January 5th" is not option five). No
+preference is read while an identity answer is awaited, so a date of birth is never
+searched.
+
+| Said | Read as (on Wed 23 Dec 2026) |
+|---|---|
+| "next Tuesday afternoon" | Tue 29 Dec, from noon |
+| "January 12th", "the 12th of Jan", "1/12" | Tue 12 Jan |
+| "the week after next", "in two weeks" | Mon 4 – Fri 8 Jan |
+| "sometime in January", "next month" | 1 – 31 Jan |
+| "early / mid / late January" | 1–10 / 11–20 / 21–31 Jan |
+| "any Thursday after Christmas" | Thursdays from 26 Dec |
+| "Monday or Wednesday" / "Monday to Wednesday" | those two days / the span |
+| "first thing", "after 3", "before 10am", "around 2" | a time-of-day window |
+
+**Choosing versus asking.** "Tuesday, please" with a Tuesday on the list chooses it. "Do
+you have anything on Tuesday afternoon?" is a new search, whatever is on the list. "None of
+those, what about Friday?" searches Friday.
+
+**Search order.** The window with the clinician asked for, then with any clinician, then
+the nearest times. Nearest is ranked by days from the window, and same weekday and time
+of day break ties. A one-day request varies the clinician; a longer one varies the day.
+
+**When nothing fits, the reason comes from the calendar:** closed for the holiday, closed
+at weekends, beyond the six-week diary, or simply full. Then the nearest times are
+offered.
+
 ## New-patient booking
 
 Collect name, DOB, phone, email (optional), reason → create a synthetic `Patient` →

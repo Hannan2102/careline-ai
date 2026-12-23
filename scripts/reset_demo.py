@@ -39,7 +39,7 @@ async def main() -> int:
             await provider.cancel_appointment(resource["id"])
         print(f"Cancelled {len(booked)} appointment(s) and released their slots.")
 
-        summary = await seed_fhir_server(client)
+        summary = await seed_fhir_server(client, prefill_diary=True)
         print("Reseeded:")
         for key, value in sorted(summary.items()):
             print(f"  {value:>6}  {key}")

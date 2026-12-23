@@ -4,6 +4,7 @@
     python scripts/seed_data.py                 # uses EHR_PROVIDER from .env
     python scripts/seed_data.py --provider local
     python scripts/seed_data.py --days 30 --dry-run
+    python scripts/seed_data.py --empty-diary     # every slot free, as the tests seed
 
 All data is fictional (synthetic-data/README.md).
 """
@@ -32,12 +33,19 @@ async def main() -> int:
     parser.add_argument("--provider", choices=["local", "memory"], default=None)
     parser.add_argument("--days", type=int, default=DEFAULT_DAYS_AHEAD)
     parser.add_argument("--dry-run", action="store_true", help="Print the dataset, write nothing.")
+    parser.add_argument(
+        "--empty-diary",
+        action="store_true",
+        help="Leave every slot free instead of prefilling a realistic diary.",
+    )
     args = parser.parse_args()
+    prefill = not args.empty_diary
 
     settings = get_settings()
     provider = args.provider or settings.ehr_provider.value
 
-    print(f"Dataset to be seeded ({args.days} days ahead):\n{dataset_report(args.days)}\n")
+    report = dataset_report(args.days, prefill_diary=prefill)
+    print(f"Dataset to be seeded ({args.days} days ahead):\n{report}\n")
     if args.dry_run:
         print("--dry-run: nothing written.")
         return 0
@@ -62,7 +70,7 @@ async def main() -> int:
                 file=sys.stderr,
             )
             return 1
-        summary = await seed_fhir_server(client, days_ahead=args.days)
+        summary = await seed_fhir_server(client, days_ahead=args.days, prefill_diary=prefill)
     finally:
         await client.aclose()
 

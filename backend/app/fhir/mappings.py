@@ -291,9 +291,14 @@ def patient_to_fhir(patient: Patient) -> FhirResource:
 
 
 def slot_to_fhir(
-    slot_id: str, schedule_ref: str, start: datetime, end: datetime, status: str = "free"
+    slot_id: str,
+    schedule_ref: str,
+    start: datetime,
+    end: datetime,
+    status: str = "free",
+    comment: str | None = None,
 ) -> FhirResource:
-    return {
+    resource: FhirResource = {
         "resourceType": "Slot",
         "id": slot_id,
         "schedule": {"reference": schedule_ref},
@@ -301,6 +306,9 @@ def slot_to_fhir(
         "start": start.isoformat().replace("+00:00", "Z"),
         "end": end.isoformat().replace("+00:00", "Z"),
     }
+    if comment:
+        resource["comment"] = comment
+    return resource
 
 
 def appointment_to_fhir(

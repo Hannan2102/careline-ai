@@ -54,10 +54,51 @@ and it only works if the record genuinely does not exist.
 Slots are generated at seed time rather than committed, so demos always have availability
 in the near future. Three practitioners × working days × a 15-minute grid (08:00–17:00
 America/New_York, less a 12:00–13:00 break) = 32 slots per practitioner per day, starting
-tomorrow. A 14-day seed produces ~960 `Slot` resources.
+tomorrow and running **42 days** ahead, so "sometime next month" has an answer.
 
-The seed also books one standing appointment — John Smith, Dr. Patel, diabetes follow-up —
-so the lookup, cancel, and reschedule demos have something to work with immediately.
+Working days are Monday to Friday **less US public holidays** (New Year's Day, MLK Day,
+Presidents' Day, Memorial Day, Juneteenth, Independence Day, Labor Day, Thanksgiving and
+the day after, Christmas Day), computed by rule in `backend/app/config/clinic.py` and
+moved to the nearest weekday when they fall on a weekend. No slot exists on a holiday, so
+the agent cannot offer one.
+
+### A lived-in diary
+
+The API and the seed scripts **prefill the diary** (`backend/app/ehr/diary.py`), so a
+caller hears a working clinic's availability instead of "8:00 AM tomorrow" every time:
+
+| Already taken | Where it comes from |
+|---|---|
+| Monday 08:00–08:30, everyone | Team huddle |
+| Wednesday afternoons, Dr. Patel | Admin afternoon |
+| Thursday mornings, Dr. Chen | Hospital rounds |
+| Friday afternoons, Dr. Johnson | Teaching afternoon |
+| Bookings made elsewhere | ~85% of the grid 1–2 days out, 70% within a week, 55% within two, 40% within four, 25% beyond |
+
+Bookings made elsewhere are drawn from the clinician and the date alone (SHA-256 seeded),
+so the same morning gives the same diary, and a day only ever fills as it approaches.
+Taken time is written as `Slot.status = busy-unavailable` with the reason in
+`Slot.comment`. `busy` is kept for slots held by an Appointment this EHR holds. A reset
+frees `busy` slots and leaves the diary alone.
+
+The **tests seed an empty diary** (every slot free, `prefill_diary=False`) so they can
+name a first offer without simulating one. Pass `--empty-diary` to the seed script for
+the same.
+
+The seed also books one standing appointment (John Smith, Dr. Patel, diabetes follow-up,
+09:00 clinic time on the first working day) so the lookup, cancel, and reschedule demos
+have something to work with immediately. The diary fill never lands on it.
+
+### What will the agent offer today?
+
+```bash
+python scripts/show_availability.py                      # follow-up, every clinician
+python scripts/show_availability.py --type new_patient   # 45-minute visits
+python scripts/show_availability.py --practitioner patel
+```
+
+It reproduces the startup seed for today's date and prints free times per clinician per
+day, closures, and the three offers the booking workflow would make first.
 
 ## Seeding
 

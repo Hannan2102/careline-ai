@@ -7,7 +7,9 @@ store: it is faster, free, and cannot be wrong (docs/call-flows.md).
 
 from __future__ import annotations
 
-from datetime import time
+from dataclasses import dataclass
+from datetime import date, time, timedelta
+from functools import lru_cache
 from zoneinfo import ZoneInfo
 
 from app.schemas.domain import ClinicLocation, Practitioner, WorkingHours
@@ -91,6 +93,103 @@ PRACTITIONERS: tuple[Practitioner, ...] = (
 PRACTITIONERS_BY_REF: dict[str, Practitioner] = {p.reference: p for p in PRACTITIONERS}
 
 
+# --------------------------------------------------------------------------
+# The clinic calendar
+# --------------------------------------------------------------------------
+#
+# Weekdays alone are not a calendar. Without these, the agent offered
+# Christmas morning to anyone who called on the 23rd, because the 25th was a
+# Friday and Fridays are working days.
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
+    """The nth given weekday of a month; ``n=-1`` is the last one."""
+    if n > 0:
+        first = date(year, month, 1)
+        return first + timedelta(days=(weekday - first.weekday()) % 7 + 7 * (n - 1))
+    following = date(year + month // 12, month % 12 + 1, 1)
+    last = following - timedelta(days=1)
+    return last - timedelta(days=(last.weekday() - weekday) % 7)
+
+
+def _observed(day: date) -> date:
+    """A holiday on a weekend is taken on the nearest weekday, as US offices do."""
+    if day.weekday() == 5:
+        return day - timedelta(days=1)
+    if day.weekday() == 6:
+        return day + timedelta(days=1)
+    return day
+
+
+def _holidays_in(year: int) -> dict[date, str]:
+    """The days this clinic closes in a year, by rule rather than by date.
+
+    Rules, so the calendar is right next year without anyone editing a list.
+    """
+    thanksgiving = _nth_weekday(year, 11, 3, 4)
+    return {
+        _observed(date(year, 1, 1)): "New Year's Day",
+        _nth_weekday(year, 1, 0, 3): "Martin Luther King Jr. Day",
+        _nth_weekday(year, 2, 0, 3): "Presidents' Day",
+        _nth_weekday(year, 5, 0, -1): "Memorial Day",
+        _observed(date(year, 6, 19)): "Juneteenth",
+        _observed(date(year, 7, 4)): "Independence Day",
+        _nth_weekday(year, 9, 0, 1): "Labor Day",
+        thanksgiving: "Thanksgiving",
+        thanksgiving + timedelta(days=1): "the day after Thanksgiving",
+        _observed(date(year, 12, 25)): "Christmas Day",
+    }
+
+
+@lru_cache(maxsize=16)
+def clinic_holidays(year: int) -> dict[date, str]:
+    """Closures falling in ``year``.
+
+    Built from the neighbouring years as well, because an observed date can
+    cross the boundary: New Year's Day 2028 is a Saturday, so the clinic is
+    shut on Friday 31 December 2027.
+    """
+    found: dict[date, str] = {}
+    for source in (year - 1, year, year + 1):
+        found.update(_holidays_in(source))
+    return {day: name for day, name in found.items() if day.year == year}
+
+
+def holiday_on(day: date) -> str | None:
+    """The holiday's name when the clinic is shut for one on ``day``."""
+    return clinic_holidays(day.year).get(day)
+
+
+@dataclass(frozen=True)
+class RecurringBlock:
+    """Standing time each week when a clinician does not see patients.
+
+    Clinic-local times. ``practitioner_ref`` of ``None`` means everyone.
+    """
+
+    weekday: int
+    starts: time
+    ends: time
+    label: str
+    practitioner_ref: str | None = None
+
+    def applies_to(self, practitioner_ref: str) -> bool:
+        return self.practitioner_ref is None or self.practitioner_ref == practitioner_ref
+
+
+#: What a real diary has and a generated grid does not: the parts of the week
+#: each clinician spends elsewhere. They are why "can I see Dr. Chen on
+#: Thursday morning?" has a real answer, and it is no.
+RECURRING_BLOCKS: tuple[RecurringBlock, ...] = (
+    RecurringBlock(0, time(8, 0), time(8, 30), "Team huddle"),
+    RecurringBlock(2, time(13, 0), time(17, 0), "Admin afternoon", "Practitioner/prac-sarah-patel"),
+    RecurringBlock(3, time(8, 0), time(12, 0), "Hospital rounds", "Practitioner/prac-emily-chen"),
+    RecurringBlock(
+        4, time(13, 0), time(17, 0), "Teaching afternoon", "Practitioner/prac-michael-johnson"
+    ),
+)
+
+
 def schedule_ref_for(practitioner_ref: str) -> str:
     """Schedule id for a practitioner, e.g. 'Practitioner/prac-x' -> 'Schedule/sched-x'."""
     return "Schedule/sched-" + practitioner_ref.rsplit("prac-", 1)[-1]
@@ -127,7 +226,8 @@ ACCEPTED_INSURANCE: tuple[str, ...] = (
 
 CLINIC_FAQ: dict[str, str] = {
     "hours": (
-        "We're open Monday through Friday, 8:00 AM to 5:00 PM, and closed on Saturday and Sunday."
+        "We're open Monday through Friday, 8:00 AM to 5:00 PM, and closed on Saturday and Sunday, "
+        "and on public holidays."
     ),
     "location": (
         f"We're at {CLINIC_LOCATION.address_line}, {CLINIC_LOCATION.city}, "
@@ -178,6 +278,23 @@ FAQ_TOPIC_ALIASES: dict[str, str] = {
     "weekend": "hours",
     "saturday": "hours",
     "sunday": "hours",
+    # Questions about being open, not every sentence that names a holiday:
+    # "can I book something after Christmas?" is a booking, and a bare
+    # "christmas" alias would outscore "book" and answer it with the hours.
+    "public_holiday": "hours",
+    "holiday_hours": "hours",
+    "open_on_holidays": "hours",
+    "open_over_the_holidays": "hours",
+    "open_on_christmas": "hours",
+    "open_at_christmas": "hours",
+    "open_over_christmas": "hours",
+    "closed_on_christmas": "hours",
+    "closed_at_christmas": "hours",
+    "closed_over_christmas": "hours",
+    "open_on_thanksgiving": "hours",
+    "closed_on_thanksgiving": "hours",
+    "open_on_new_year": "hours",
+    "closed_on_new_year": "hours",
     "location": "location",
     "address": "location",
     "directions": "location",

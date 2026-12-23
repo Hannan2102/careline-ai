@@ -18,14 +18,19 @@ from enum import StrEnum
 from pydantic import BaseModel, ConfigDict
 
 from app.agents.state import SessionState
-from app.config.clinic import CLINIC_LOCATION
+from app.config.clinic import CLINIC_LOCATION, PRACTITIONERS_BY_REF
 from app.observability.logging import get_logger
-from app.schemas.domain import Appointment, AuditAction, EscalationCategory
+from app.schemas.domain import Appointment, AuditAction, AvailableSlot, EscalationCategory
+from app.schemas.preferences import DatePreference
 from app.services.access_control import require_verified_patient
 from app.services.audit_service import AuditService
 from app.services.base import ConflictError, NotFoundError, NotOwnedError, UpstreamUnavailableError
 from app.services.escalation_service import EscalationService
-from app.services.scheduling_service import DEFAULT_OFFER_COUNT, SchedulingService
+from app.services.scheduling_service import (
+    DEFAULT_OFFER_COUNT,
+    MAX_SEARCH_WINDOW_DAYS,
+    SchedulingService,
+)
 from app.services.verification_service import (
     SecondFactorType,
     VerificationService,
@@ -36,6 +41,7 @@ from app.utils.formatting import (
     format_time,
     mentions_a_weekday,
 )
+from app.utils.scheduling import clinic_date
 from app.workflows.base import (
     AwaitedInput,
     Offer,
@@ -46,6 +52,7 @@ from app.workflows.base import (
     begin_request,
 )
 from app.workflows.identity import ASK_NAME, IdentityCollector, IdentityOutcome
+from app.workflows.preferences import capitalised, why_nothing
 
 logger = get_logger(__name__)
 
@@ -101,6 +108,8 @@ class ManagementInput(BaseModel):
     slot_choice: int | None = None
     none_suitable: bool = False
     confirm: bool | None = None
+    #: Where the caller would like the appointment moved to.
+    date_preference: DatePreference | None = None
 
 
 class AppointmentManagementWorkflow:
@@ -144,6 +153,11 @@ class AppointmentManagementWorkflow:
         moment = now or datetime.now(UTC)
         if turn.action is not None:
             memory.set("action", turn.action.value)
+        if (
+            turn.date_preference is not None
+            and memory.get("action") == ManagementAction.RESCHEDULE.value
+        ):
+            memory.set("preference", turn.date_preference.model_dump(mode="json"))
 
         try:
             match state:
@@ -246,7 +260,9 @@ class AppointmentManagementWorkflow:
                 f"You have a few coming up: {listing}. Which one did you mean?",
             )
 
-        chosen = self._resolve_choice(appointments, turn.appointment_choice, turn.utterance)
+        chosen = self._resolve_choice(
+            appointments, turn.appointment_choice, turn.utterance, turn.date_preference
+        )
         if chosen is None:
             listing = "; ".join(
                 f"{position}) {format_appointment(a.start, a.practitioner_name)}"
@@ -270,7 +286,9 @@ class AppointmentManagementWorkflow:
         if not appointments:
             return await self._load_appointments(session, turn, now)
 
-        chosen = self._resolve_choice(appointments, turn.appointment_choice, turn.utterance)
+        chosen = self._resolve_choice(
+            appointments, turn.appointment_choice, turn.utterance, turn.date_preference
+        )
         if chosen is None:
             listing = "; ".join(
                 f"{position}) {format_appointment(a.start, a.practitioner_name)}"
@@ -381,6 +399,9 @@ class AppointmentManagementWorkflow:
         appointment: Appointment,
         now: datetime,
     ) -> WorkflowResponse:
+        preference = self._preference(self._memory(session), appointment)
+        if preference is not None:
+            return await self._offer_for_preference(session, turn, appointment, preference, now)
         start = now.date() + timedelta(days=1)
         slots = await self.scheduling.find_offers(
             appointment_type=appointment.appointment_type,
@@ -410,6 +431,11 @@ class AppointmentManagementWorkflow:
                 "our front desk, who can look at other options.",
             )
 
+        return self._offer(session, slots, "I can move that to:")
+
+    def _offer(
+        self, session: SessionState, slots: list[AvailableSlot], preamble: str
+    ) -> WorkflowResponse:
         offers = tuple(
             SlotOffer(
                 index=position,
@@ -428,10 +454,85 @@ class AppointmentManagementWorkflow:
             session,
             ManagementState.OFFERING_SLOTS,
             WorkflowStatus.AWAITING_INPUT,
-            f"I can move that to: {listing}. Which would you prefer?",
+            f"{preamble} {listing}. Which would you prefer?",
             awaiting=AwaitedInput.SLOT_CHOICE,
             offers=offers,
         )
+
+    @staticmethod
+    def _preference(memory: WorkflowMemory, appointment: Appointment) -> DatePreference | None:
+        """The date to move to, unless it is only the day of the one being moved.
+
+        "Tuesday" is how a caller with two appointments says which one to
+        move; searching Tuesday for somewhere to move it would offer them the
+        day they are trying to leave.
+        """
+        raw = memory.get("preference")
+        if not isinstance(raw, dict):
+            return None
+        preference = DatePreference.model_validate(raw)
+        if preference.single_day == clinic_date(appointment.start) and not preference.has_time:
+            return None
+        return preference
+
+    async def _offer_for_preference(
+        self,
+        session: SessionState,
+        turn: ManagementInput,
+        appointment: Appointment,
+        preference: DatePreference,
+        now: datetime,
+    ) -> WorkflowResponse:
+        """The same order as booking: their clinician, anyone, then the nearest."""
+        appointment_type = appointment.appointment_type
+        practitioner_ref = appointment.practitioner_ref
+        asked = preference.describe()
+
+        begin = max(preference.earliest, now.date() + timedelta(days=1))
+        end = min(preference.latest, begin + timedelta(days=MAX_SEARCH_WINDOW_DAYS))
+
+        async def within(practitioner: str | None) -> list[AvailableSlot]:
+            if end < begin:
+                return []
+            return await self.scheduling.find_offers(
+                appointment_type=appointment_type,
+                start_date=begin,
+                end_date=end,
+                practitioner_ref=practitioner,
+                count=DEFAULT_OFFER_COUNT,
+                now=now,
+                preference=preference,
+            )
+
+        slots = await within(practitioner_ref)
+        if slots:
+            return self._offer(session, slots, f"{capitalised(asked)} I can move it to:")
+
+        slots = await within(None)
+        if slots:
+            practitioner = PRACTITIONERS_BY_REF.get(practitioner_ref)
+            name = practitioner.display_name if practitioner else "Your clinician"
+            return self._offer(
+                session,
+                slots,
+                f"{name} isn't free {asked}, but I could move it to one of these "
+                "with another clinician:",
+            )
+
+        slots = await self.scheduling.find_nearest_offers(
+            appointment_type, preference, practitioner_ref, now=now
+        ) or await self.scheduling.find_nearest_offers(appointment_type, preference, None, now=now)
+        if not slots:
+            return self._escalate(
+                session,
+                turn,
+                EscalationCategory.ADMINISTRATIVE,
+                f"No alternative availability near {asked} for a reschedule.",
+                "I can't find another suitable time at the moment. Let me pass you to "
+                "our front desk, who can look at other options.",
+            )
+        reason = why_nothing(preference, [s.start for s in slots], now)
+        return self._offer(session, slots, f"{reason} The nearest I can move it to:")
 
     async def _handle_slot_choice(
         self, session: SessionState, turn: ManagementInput, now: datetime
@@ -439,6 +540,10 @@ class AppointmentManagementWorkflow:
         memory = self._memory(session)
         offers = self._stored_offers(memory)
         appointment = Appointment.model_validate(memory.get("selected"))
+
+        if turn.date_preference is not None and turn.slot_choice is None:
+            memory.set("preference", turn.date_preference.model_dump(mode="json"))
+            return await self._offer_alternatives(session, turn, appointment, now)
 
         if turn.none_suitable:
             return self._escalate(
@@ -479,6 +584,10 @@ class AppointmentManagementWorkflow:
         memory = self._memory(session)
         appointment = Appointment.model_validate(memory.get("selected"))
         chosen = SlotOffer.model_validate(memory.get("chosen"))
+
+        if turn.date_preference is not None and turn.confirm is not True:
+            memory.set("preference", turn.date_preference.model_dump(mode="json"))
+            return await self._offer_alternatives(session, turn, appointment, now)
 
         if turn.confirm is None:
             return self._respond(
@@ -544,14 +653,20 @@ class AppointmentManagementWorkflow:
 
     @staticmethod
     def _resolve_choice(
-        appointments: list[Appointment], choice: int | None, utterance: str = ""
+        appointments: list[Appointment],
+        choice: int | None,
+        utterance: str = "",
+        destination: DatePreference | None = None,
     ) -> Appointment | None:
         by_day = AppointmentManagementWorkflow._resolve_by_day(appointments, utterance)
         if by_day is not None:
             return by_day
         # A day was named and it matched nothing of theirs. Better to ask than
-        # to fall back on a number found elsewhere in the sentence.
-        if mentions_a_weekday(utterance):
+        # to fall back on a number found elsewhere in the sentence -- unless
+        # the day is where they want to go: "move my appointment to Thursday"
+        # names no appointment at all, and with only one to move, asking which
+        # was meant is a question with one answer.
+        if mentions_a_weekday(utterance) and destination is None:
             return None
         if len(appointments) == 1 and choice is None:
             return appointments[0]
